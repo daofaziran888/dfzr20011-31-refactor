@@ -29,6 +29,20 @@ class Store:
                 "CREATE TABLE IF NOT EXISTS cross_refs (source_module TEXT, source_id INTEGER, "
                 "target_module TEXT, target_id INTEGER, ref_type TEXT, PRIMARY KEY (source_module, source_id, target_module, target_id, ref_type))"
             )
+            # 现场确认回执：按客户端 request_id 保存，重放/重启后仍可查回原办理。
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS confirmations (request_id TEXT PRIMARY KEY, payload TEXT NOT NULL)"
+            )
+            # 交接流水：同一任务可多次交接，最后一条的 to_operator 是当前接手人。
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS handovers (id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                "module TEXT NOT NULL, entry_id INTEGER NOT NULL, payload TEXT NOT NULL)"
+            )
+            # 领取/验收流水：保留上一位经办人确实办完的结果，交接后仍可回查。
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS claims (id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                "module TEXT NOT NULL, entry_id INTEGER NOT NULL, operator TEXT NOT NULL, payload TEXT NOT NULL)"
+            )
             db.executemany(
                 "INSERT OR IGNORE INTO modules VALUES (?,?)",
                 [
@@ -87,6 +101,89 @@ class Store:
 
     def find(self, module, entry_id):
         return next((row for row in self.rows(module) if row["id"] == entry_id), None)
+
+    def _execute(self, statement, params):
+        """在活跃事务里复用同一连接，否则独立提交，保证单据与回执同生同灭。"""
+        db = self._active_db()
+        if db:
+            db.execute(statement, params)
+            return
+        with closing(self.connect()) as conn:
+            conn.execute(statement, params)
+            conn.commit()
+
+    def _fetch(self, statement, params):
+        db = self._active_db()
+        if db:
+            return db.execute(statement, params).fetchall()
+        with closing(self.connect()) as conn:
+            return conn.execute(statement, params).fetchall()
+
+    # ── 现场确认回执 ──
+
+    def get_confirmation(self, request_id):
+        """读取已落库的确认回执；同一请求重放时据此接续原办理。"""
+        if not request_id:
+            return None
+        rows = self._fetch(
+            "SELECT payload FROM confirmations WHERE request_id=?", (request_id,)
+        )
+        return json.loads(rows[0][0]) if rows else None
+
+    def get_confirmations_for(self, module, entry_id):
+        """按来源单据反查现场确认回执（用于重放、核对和交接）。"""
+        rows = self._fetch(
+            "SELECT payload FROM confirmations WHERE module=? AND entry_id=? "
+            "ORDER BY rowid",
+            (module, entry_id),
+        )
+        return [json.loads(row[0]) for row in rows]
+
+    def save_confirmation(self, request_id, receipt):
+        if not request_id:
+            return
+        self._execute(
+            "INSERT INTO confirmations (request_id, payload) VALUES (?,?)",
+            (request_id, json.dumps(receipt, ensure_ascii=False)),
+        )
+
+    # ── 交接与领取 ──
+
+    def add_handover(self, module, entry_id, handover):
+        self._execute(
+            "INSERT INTO handovers (module, entry_id, payload) VALUES (?,?,?)",
+            (module, entry_id, json.dumps(handover, ensure_ascii=False)),
+        )
+
+    def get_handovers(self, module, entry_id):
+        rows = self._fetch(
+            "SELECT payload FROM handovers WHERE module=? AND entry_id=? ORDER BY id",
+            (module, entry_id),
+        )
+        return [json.loads(row[0]) for row in rows]
+
+    def last_handover(self, module, entry_id):
+        handovers = self.get_handovers(module, entry_id)
+        return handovers[-1] if handovers else None
+
+    def add_claim(self, module, entry_id, claim):
+        self._execute(
+            "INSERT INTO claims (module, entry_id, operator, payload) VALUES (?,?,?,?)",
+            (module, entry_id, claim.get("operator", ""), json.dumps(claim, ensure_ascii=False)),
+        )
+
+    def get_claims(self, module, entry_id):
+        rows = self._fetch(
+            "SELECT payload FROM claims WHERE module=? AND entry_id=? ORDER BY id",
+            (module, entry_id),
+        )
+        return [json.loads(row[0]) for row in rows]
+
+    def get_claims_by_operator(self, operator):
+        rows = self._fetch(
+            "SELECT payload FROM claims WHERE operator=? ORDER BY id", (operator,)
+        )
+        return [json.loads(row[0]) for row in rows]
 
     # ── Cross-module association methods ──
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from app.services.confirmation import CLAIM_ACTIONS, HANDOVER_ACTIONS, workflow
 from app.store import store
 
 
@@ -15,6 +16,10 @@ class BaseModuleService:
     ACTION_RULES: dict[str, str] = {}
     NEGATIVE_ACTIONS: list[str] = []
     ACTION_HOLD = None
+    # 发布/上报动作的现场确认回执规则，由各模块登记到共享流程。
+    CONFIRMATION = None
+    # 需要领取/验收、接手的下游模块 key。
+    TARGET_FLOW: str | None = None
 
     def list_entries(
         self,
@@ -64,9 +69,51 @@ class BaseModuleService:
         rows.append(entry)
         return entry, []
 
-    def run_action(self, entry_id: int, action: str) -> tuple[dict[str, Any] | None, str]:
+    def run_action(
+        self,
+        entry_id: int,
+        action: str,
+        request_id: str | None = None,
+        operator: str | None = None,
+        to_operator: str | None = None,
+        reason: str | None = None,
+    ) -> tuple[dict[str, Any] | None, str]:
+        entry, message, _ = self.run_action_detail(
+            entry_id, action, request_id, operator, to_operator, reason
+        )
+        return entry, message
+
+    def run_action_detail(
+        self,
+        entry_id: int,
+        action: str,
+        request_id: str | None = None,
+        operator: str | None = None,
+        to_operator: str | None = None,
+        reason: str | None = None,
+    ) -> tuple[dict[str, Any] | None, str, dict[str, Any] | None]:
+        """执行动作并带回现场确认回执；原有动作仍按 (entry, message) 返回。"""
+        if self.CONFIRMATION is not None and action == self.CONFIRMATION.action:
+            return workflow.submit(self, entry_id, action, request_id, operator)
+        if self.TARGET_FLOW:
+            claim_action = getattr(self, "CLAIM_ACTION", None) or self.ENTITY + "领取"
+            if action == claim_action:
+                # 新的领取动作必须记录实际受理人。
+                entry, message = workflow.claim(self.TARGET_FLOW, entry_id, operator)
+                return entry, message, None
+            accept_action = getattr(self, "ACCEPT_ACTION", None)
+            if accept_action and action == accept_action and operator:
+                # 带受理人的验收走接手核对；不带受理人时保持原有验收流转。
+                entry, message = workflow.claim(self.TARGET_FLOW, entry_id, operator)
+                return entry, message, None
+            if action in HANDOVER_ACTIONS:
+                entry, message = workflow.handover(
+                    self.TARGET_FLOW, entry_id, operator, to_operator, reason
+                )
+                return entry, message, None
         with store.edit(self.MODULE):
-            return self._run_action(entry_id, action)
+            entry, message = self._run_action(entry_id, action)
+        return entry, message, None
 
     def _run_action(self, entry_id: int, action: str) -> tuple[dict[str, Any] | None, str]:
         entry = store.find(self.MODULE, entry_id)
